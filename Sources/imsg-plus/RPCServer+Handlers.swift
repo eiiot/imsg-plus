@@ -178,6 +178,32 @@ extension RPCServer {
     )
     respond(id: id, result: ["ok": true])
   }
+
+  func handleTyping(id: Any?, params: [String: Any]) async throws {
+    guard let handle = stringParam(params["handle"]) else {
+      throw RPCError.invalidParams("handle is required")
+    }
+    guard let stateStr = stringParam(params["state"]) else {
+      throw RPCError.invalidParams("state is required (on or off)")
+    }
+    guard stateStr == "on" || stateStr == "off" else {
+      throw RPCError.invalidParams("state must be 'on' or 'off'")
+    }
+
+    let bridge = IMCoreBridge.shared
+    try await bridge.setTyping(for: handle, typing: stateStr == "on")
+    respond(id: id, result: ["ok": true])
+  }
+
+  func handleRead(id: Any?, params: [String: Any]) async throws {
+    guard let handle = stringParam(params["handle"]) else {
+      throw RPCError.invalidParams("handle is required")
+    }
+
+    let bridge = IMCoreBridge.shared
+    try await bridge.markAsRead(handle: handle)
+    respond(id: id, result: ["ok": true])
+  }
 }
 
 private func buildMessagePayload(

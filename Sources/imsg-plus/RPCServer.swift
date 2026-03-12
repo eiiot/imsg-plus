@@ -90,6 +90,10 @@ final class RPCServer {
         try await handleWatchUnsubscribe(id: id, params: params)
       case "send":
         try await handleSend(params: params, id: id)
+      case "typing":
+        try await handleTyping(id: id, params: params)
+      case "read":
+        try await handleRead(id: id, params: params)
       default:
         output.sendError(id: id, error: RPCError.methodNotFound(method))
       }
