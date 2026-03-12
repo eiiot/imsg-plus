@@ -177,9 +177,9 @@ Use **either** `to` **or** one of the `chat_*` parameters — not both. The `cha
 
 ## JSON output
 `imsg-plus chats --json` emits one JSON object per chat with fields: `id`, `name`, `identifier`, `service`, `last_message_at`.
-`imsg-plus history --json` and `imsg-plus watch --json` emit one JSON object per message with fields: `id`, `chat_id`, `guid`, `reply_to_guid`, `sender`, `is_from_me`, `text`, `created_at`, `attachments` (array of metadata with `filename`, `transfer_name`, `uti`, `mime_type`, `total_bytes`, `is_sticker`, `original_path`, `missing`), `reactions`.
+`imsg-plus history --json` and `imsg-plus watch --json` emit one JSON object per message with fields: `id`, `chat_id`, `guid`, `reply_to_guid`, `destination_caller_id`, `sender`, `is_from_me`, `text`, `created_at`, `attachments` (array of metadata with `filename`, `transfer_name`, `uti`, `mime_type`, `total_bytes`, `is_sticker`, `original_path`, `missing`), `reactions`.
 
-Note: `reply_to_guid` and `reactions` are read-only metadata.
+Note: `reply_to_guid`, `destination_caller_id`, and `reactions` are read-only metadata.
 
 ## Permissions troubleshooting
 

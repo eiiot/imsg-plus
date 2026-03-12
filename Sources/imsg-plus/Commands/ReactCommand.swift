@@ -5,126 +5,226 @@ import IMsgCore
 enum ReactCommand {
   static let spec = CommandSpec(
     name: "react",
-    abstract: "Send tapback reactions to messages",
+    abstract: "Send a tapback reaction to the most recent message",
     discussion: """
-      Add or remove tapback reactions (love, like, dislike, laugh, emphasis, question)
-      to specific messages. Use the message GUID from history or watch commands.
+      Sends a tapback reaction to the most recent incoming message in the specified chat.
+
+      IMPORTANT LIMITATIONS:
+      - Only reacts to the MOST RECENT incoming message in the conversation
+      - Requires Messages.app to be running
+      - Uses UI automation (System Events) which requires accessibility permissions
 
       Reaction types:
-      • love/heart - ❤️
-      • thumbsup/like - 👍
-      • thumbsdown/dislike - 👎
-      • haha/laugh - 😂
-      • emphasis/!! - ‼️
-      • question/? - ❓
-
-      Add --remove flag to remove an existing reaction.
-
-      Note: Requires advanced permissions (SIP disabled) for full functionality.
+        love (❤️), like (👍), dislike (👎), laugh (😂), emphasis (‼️), question (❓)
+        Or any single emoji for custom reactions (iOS 17+ / macOS 14+)
       """,
     signature: CommandSignatures.withRuntimeFlags(
       CommandSignature(
         options: CommandSignatures.baseOptions() + [
+          .make(label: "chatID", names: [.long("chat-id")], help: "chat rowid to react in"),
           .make(
-            label: "handle", names: [.long("handle")],
-            help: "Phone number, email, or chat identifier"),
-          .make(label: "guid", names: [.long("guid")], help: "Message GUID to react to"),
-          .make(
-            label: "type", names: [.long("type")],
-            help: "Reaction type: love, thumbsup, thumbsdown, haha, emphasis, question"),
+            label: "reaction", names: [.long("reaction"), .short("r")],
+            help: "reaction type: love, like, dislike, laugh, emphasis, question, or emoji"),
         ],
-        flags: [
-          .make(
-            label: "remove", names: [.long("remove")],
-            help: "Remove the reaction instead of adding it")
-        ]
+        flags: []
       )
     ),
     usageExamples: [
-      "imsg-plus react --handle +14155551234 --guid ABC123-456 --type love",
-      "imsg-plus react --handle john@example.com --guid XYZ789 --type thumbsup",
-      "imsg-plus react --handle +14155551234 --guid ABC123-456 --type haha --remove",
-      "imsg-plus react --handle chat123456789 --guid MSG-001 --type question",
+      "imsg-plus react --chat-id 1 --reaction like",
+      "imsg-plus react --chat-id 1 -r love",
+      "imsg-plus react --chat-id 1 -r 🎉",
     ]
   ) { values, runtime in
     try await run(values: values, runtime: runtime)
   }
 
-  static func run(values: ParsedValues, runtime: RuntimeOptions) async throws {
-    guard let handle = values.option("handle") else {
-      throw IMsgError.invalidArgument("--handle is required")
+  static func run(
+    values: ParsedValues,
+    runtime: RuntimeOptions,
+    storeFactory: @escaping (String) throws -> MessageStore = { try MessageStore(path: $0) },
+    appleScriptRunner: @escaping (String, [String]) throws -> Void = { source, arguments in
+      try runAppleScript(source, arguments: arguments)
     }
-    guard let guid = values.option("guid") else {
-      throw IMsgError.invalidArgument("--guid is required")
+  ) async throws {
+    guard let chatID = values.optionInt64("chatID") else {
+      throw ParsedValuesError.missingOption("chat-id")
     }
-    guard let typeStr = values.option("type") else {
-      throw IMsgError.invalidArgument("--type is required")
+    guard let reactionString = values.option("reaction") else {
+      throw ParsedValuesError.missingOption("reaction")
     }
-    let remove = values.flag("remove")
-
-    guard let tapbackType = TapbackType.from(string: typeStr, remove: remove) else {
-      throw IMsgError.invalidArgument(
-        """
-        Invalid reaction type: '\(typeStr)'
-        Valid types: love, thumbsup, thumbsdown, haha, emphasis, question
-        """)
+    guard let reactionType = ReactionType.parse(reactionString) else {
+      throw IMsgError.invalidReaction(reactionString)
     }
-
-    let bridge = IMCoreBridge.shared
-    let availability = bridge.checkAvailability()
-
-    if !availability.available {
-      print("⚠️  \(availability.message)")
-      print("\nTapback reactions require advanced features to be enabled.")
-      print("See: https://github.com/steipete/imsg#advanced-features")
-      return
+    if case .custom(let emoji) = reactionType, !isSingleEmoji(emoji) {
+      throw IMsgError.invalidReaction(reactionString)
     }
 
-    do {
-      try await bridge.sendTapback(to: handle, messageGUID: guid, type: tapbackType)
+    // Get chat info for the GUID
+    let dbPath = values.option("db") ?? MessageStore.defaultPath
+    let store = try storeFactory(dbPath)
+    guard let chatInfo = try store.chatInfo(chatID: chatID) else {
+      throw IMsgError.chatNotFound(chatID: chatID)
+    }
 
-      let action = remove ? "removed" : "added"
-      let emoji = emojiForTapback(tapbackType)
+    let chatLookup = preferredChatLookup(chatInfo: chatInfo)
 
-      if runtime.jsonOutput {
-        let output: [String: Any] = [
-          "success": true,
-          "handle": handle,
-          "message_guid": guid,
-          "reaction": tapbackType.displayName,
-          "action": action,
-          "emoji": emoji,
-          "timestamp": ISO8601DateFormatter().string(from: Date()),
-        ]
-        print(JSONSerialization.string(from: output))
-      } else {
-        print("\(emoji) Reaction \(action): \(tapbackType.displayName) on message \(guid)")
-      }
-    } catch let error as IMCoreBridgeError {
-      if runtime.jsonOutput {
-        let output: [String: Any] = [
-          "success": false,
-          "error": error.description,
-          "handle": handle,
-          "message_guid": guid,
-          "reaction": tapbackType.displayName,
-        ]
-        print(JSONSerialization.string(from: output))
-      } else {
-        print("❌ \(error)")
-      }
-      throw error
+    // Send the reaction via AppleScript + System Events
+    try sendReaction(
+      reactionType: reactionType,
+      chatGUID: chatInfo.guid,
+      chatLookup: chatLookup,
+      appleScriptRunner: appleScriptRunner
+    )
+
+    if runtime.jsonOutput {
+      let result = ReactResult(
+        success: true,
+        chatID: chatID,
+        reactionType: reactionType.name,
+        reactionEmoji: reactionType.emoji
+      )
+      try JSONLines.print(result)
+    } else {
+      print("Sent \(reactionType.emoji) reaction to chat \(chatID)")
     }
   }
 
-  private static func emojiForTapback(_ type: TapbackType) -> String {
-    switch type {
-    case .love, .removeLove: return "❤️"
-    case .thumbsUp, .removeThumbsUp: return "👍"
-    case .thumbsDown, .removeThumbsDown: return "👎"
-    case .haha, .removeHaha: return "😂"
-    case .emphasis, .removeEmphasis: return "‼️"
-    case .question, .removeQuestion: return "❓"
+  private static func sendReaction(
+    reactionType: ReactionType,
+    chatGUID: String,
+    chatLookup: String,
+    appleScriptRunner: @escaping (String, [String]) throws -> Void
+  ) throws {
+    let keyNumber: Int
+    switch reactionType {
+    case .love: keyNumber = 1
+    case .like: keyNumber = 2
+    case .dislike: keyNumber = 3
+    case .laugh: keyNumber = 4
+    case .emphasis: keyNumber = 5
+    case .question: keyNumber = 6
+    case .custom:
+      let script = """
+        on run argv
+          set chatGUID to item 1 of argv
+          set chatLookup to item 2 of argv
+          set customEmoji to item 3 of argv
+
+          tell application "Messages"
+            activate
+            set targetChat to chat id chatGUID
+          end tell
+
+          delay 0.3
+
+          tell application "System Events"
+            tell process "Messages"
+              keystroke "f" using command down
+              delay 0.15
+              keystroke "a" using command down
+              keystroke chatLookup
+              delay 0.25
+              key code 36
+              delay 0.35
+              keystroke "t" using command down
+              delay 0.2
+              keystroke customEmoji
+              delay 0.1
+              key code 36
+            end tell
+          end tell
+        end run
+        """
+      try appleScriptRunner(script, [chatGUID, chatLookup, reactionType.emoji])
+      return
     }
+
+    let script = """
+      on run argv
+        set chatGUID to item 1 of argv
+        set chatLookup to item 2 of argv
+        set reactionKey to item 3 of argv
+
+        tell application "Messages"
+          activate
+          set targetChat to chat id chatGUID
+        end tell
+
+        delay 0.3
+
+        tell application "System Events"
+          tell process "Messages"
+            keystroke "f" using command down
+            delay 0.15
+            keystroke "a" using command down
+            keystroke chatLookup
+            delay 0.25
+            key code 36
+            delay 0.35
+            keystroke "t" using command down
+            delay 0.2
+            keystroke reactionKey
+          end tell
+        end tell
+      end run
+      """
+    try appleScriptRunner(script, [chatGUID, chatLookup, "\(keyNumber)"])
+  }
+
+  private static func preferredChatLookup(chatInfo: ChatInfo) -> String {
+    let preferred = chatInfo.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !preferred.isEmpty {
+      return preferred
+    }
+    let identifier = chatInfo.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !identifier.isEmpty {
+      return identifier
+    }
+    return chatInfo.guid
+  }
+
+  private static func isSingleEmoji(_ value: String) -> Bool {
+    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.count == 1 else { return false }
+    guard let scalar = trimmed.unicodeScalars.first else { return false }
+    return scalar.properties.isEmoji || scalar.properties.isEmojiPresentation
+  }
+
+  private static func runAppleScript(_ source: String, arguments: [String]) throws {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    process.arguments = ["-l", "AppleScript", "-"] + arguments
+
+    let stdinPipe = Pipe()
+    let stderrPipe = Pipe()
+    process.standardInput = stdinPipe
+    process.standardError = stderrPipe
+
+    try process.run()
+    if let data = source.data(using: .utf8) {
+      stdinPipe.fileHandleForWriting.write(data)
+    }
+    stdinPipe.fileHandleForWriting.closeFile()
+    process.waitUntilExit()
+
+    if process.terminationStatus != 0 {
+      let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+      let message = String(data: data, encoding: .utf8) ?? "Unknown AppleScript error"
+      throw IMsgError.appleScriptFailure(message.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+  }
+}
+
+struct ReactResult: Codable {
+  let success: Bool
+  let chatID: Int64
+  let reactionType: String
+  let reactionEmoji: String
+
+  enum CodingKeys: String, CodingKey {
+    case success
+    case chatID = "chat_id"
+    case reactionType = "reaction_type"
+    case reactionEmoji = "reaction_emoji"
   }
 }

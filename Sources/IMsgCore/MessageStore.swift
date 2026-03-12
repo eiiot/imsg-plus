@@ -16,9 +16,21 @@ public final class MessageStore: @unchecked Sendable {
   private let queueKey = DispatchSpecificKey<Void>()
   let hasAttributedBody: Bool
   let hasReactionColumns: Bool
+  let hasThreadOriginatorGUIDColumn: Bool
   let hasDestinationCallerID: Bool
   let hasAudioMessageColumn: Bool
   let hasAttachmentUserInfo: Bool
+  let hasBalloonBundleIDColumn: Bool
+
+  private struct URLBalloonDedupeEntry: Sendable {
+    let rowID: Int64
+    let date: Date
+  }
+
+  private static let urlBalloonDedupeWindow: TimeInterval = 90
+  private static let urlBalloonDedupeRetention: TimeInterval = 10 * 60
+
+  private var urlBalloonDedupe: [String: URLBalloonDedupeEntry] = [:]
 
   public init(path: String = MessageStore.defaultPath) throws {
     let normalized = NSString(string: path).expandingTildeInPath
@@ -30,17 +42,18 @@ public final class MessageStore: @unchecked Sendable {
       let location = Connection.Location.uri(uri, parameters: [.mode(.readOnly)])
       self.connection = try Connection(location, readonly: true)
       self.connection.busyTimeout = 5
-      self.hasAttributedBody = MessageStore.detectAttributedBody(connection: self.connection)
-      self.hasReactionColumns = MessageStore.detectReactionColumns(connection: self.connection)
-      self.hasDestinationCallerID = MessageStore.detectDestinationCallerID(
-        connection: self.connection
+      let messageColumns = MessageStore.tableColumns(connection: self.connection, table: "message")
+      let attachmentColumns = MessageStore.tableColumns(
+        connection: self.connection,
+        table: "attachment"
       )
-      self.hasAudioMessageColumn = MessageStore.detectAudioMessageColumn(
-        connection: self.connection
-      )
-      self.hasAttachmentUserInfo = MessageStore.detectAttachmentUserInfo(
-        connection: self.connection
-      )
+      self.hasAttributedBody = messageColumns.contains("attributedbody")
+      self.hasReactionColumns = MessageStore.reactionColumnsPresent(in: messageColumns)
+      self.hasThreadOriginatorGUIDColumn = messageColumns.contains("thread_originator_guid")
+      self.hasDestinationCallerID = messageColumns.contains("destination_caller_id")
+      self.hasAudioMessageColumn = messageColumns.contains("is_audio_message")
+      self.hasAttachmentUserInfo = attachmentColumns.contains("user_info")
+      self.hasBalloonBundleIDColumn = messageColumns.contains("balloon_bundle_id")
     } catch {
       throw MessageStore.enhance(error: error, path: normalized)
     }
@@ -51,39 +64,53 @@ public final class MessageStore: @unchecked Sendable {
     path: String,
     hasAttributedBody: Bool? = nil,
     hasReactionColumns: Bool? = nil,
+    hasThreadOriginatorGUIDColumn: Bool? = nil,
     hasDestinationCallerID: Bool? = nil,
     hasAudioMessageColumn: Bool? = nil,
-    hasAttachmentUserInfo: Bool? = nil
+    hasAttachmentUserInfo: Bool? = nil,
+    hasBalloonBundleIDColumn: Bool? = nil
   ) throws {
     self.path = path
     self.queue = DispatchQueue(label: "imsg.db.test", qos: .userInitiated)
     self.queue.setSpecific(key: queueKey, value: ())
     self.connection = connection
     self.connection.busyTimeout = 5
+    let messageColumns = MessageStore.tableColumns(connection: connection, table: "message")
+    let attachmentColumns = MessageStore.tableColumns(connection: connection, table: "attachment")
     if let hasAttributedBody {
       self.hasAttributedBody = hasAttributedBody
     } else {
-      self.hasAttributedBody = MessageStore.detectAttributedBody(connection: connection)
+      self.hasAttributedBody = messageColumns.contains("attributedbody")
     }
     if let hasReactionColumns {
       self.hasReactionColumns = hasReactionColumns
     } else {
-      self.hasReactionColumns = MessageStore.detectReactionColumns(connection: connection)
+      self.hasReactionColumns = MessageStore.reactionColumnsPresent(in: messageColumns)
+    }
+    if let hasThreadOriginatorGUIDColumn {
+      self.hasThreadOriginatorGUIDColumn = hasThreadOriginatorGUIDColumn
+    } else {
+      self.hasThreadOriginatorGUIDColumn = messageColumns.contains("thread_originator_guid")
     }
     if let hasDestinationCallerID {
       self.hasDestinationCallerID = hasDestinationCallerID
     } else {
-      self.hasDestinationCallerID = MessageStore.detectDestinationCallerID(connection: connection)
+      self.hasDestinationCallerID = messageColumns.contains("destination_caller_id")
     }
     if let hasAudioMessageColumn {
       self.hasAudioMessageColumn = hasAudioMessageColumn
     } else {
-      self.hasAudioMessageColumn = MessageStore.detectAudioMessageColumn(connection: connection)
+      self.hasAudioMessageColumn = messageColumns.contains("is_audio_message")
     }
     if let hasAttachmentUserInfo {
       self.hasAttachmentUserInfo = hasAttachmentUserInfo
     } else {
-      self.hasAttachmentUserInfo = MessageStore.detectAttachmentUserInfo(connection: connection)
+      self.hasAttachmentUserInfo = attachmentColumns.contains("user_info")
+    }
+    if let hasBalloonBundleIDColumn {
+      self.hasBalloonBundleIDColumn = hasBalloonBundleIDColumn
+    } else {
+      self.hasBalloonBundleIDColumn = messageColumns.contains("balloon_bundle_id")
     }
   }
 
@@ -170,6 +197,38 @@ public final class MessageStore: @unchecked Sendable {
     return try queue.sync {
       try block(connection)
     }
+  }
+
+  func shouldSkipURLBalloonDuplicate(
+    chatID: Int64,
+    sender: String,
+    text: String,
+    isFromMe: Bool,
+    date: Date,
+    rowID: Int64
+  ) -> Bool {
+    guard !text.isEmpty else { return false }
+
+    pruneURLBalloonDedupe(referenceDate: date)
+
+    let key = "\(chatID)|\(isFromMe ? 1 : 0)|\(sender)|\(text)"
+    let current = URLBalloonDedupeEntry(rowID: rowID, date: date)
+    guard let previous = urlBalloonDedupe[key] else {
+      urlBalloonDedupe[key] = current
+      return false
+    }
+
+    urlBalloonDedupe[key] = current
+    if rowID <= previous.rowID {
+      return true
+    }
+    return date.timeIntervalSince(previous.date) <= MessageStore.urlBalloonDedupeWindow
+  }
+
+  private func pruneURLBalloonDedupe(referenceDate: Date) {
+    guard !urlBalloonDedupe.isEmpty else { return }
+    let cutoff = referenceDate.addingTimeInterval(-MessageStore.urlBalloonDedupeRetention)
+    urlBalloonDedupe = urlBalloonDedupe.filter { $0.value.date >= cutoff }
   }
 }
 
@@ -344,7 +403,7 @@ extension MessageStore {
   }
 
   /// Extract custom emoji from reaction message text like "Reacted 🎉 to "original message""
-  private func extractCustomEmoji(from text: String) -> String? {
+  func extractCustomEmoji(from text: String) -> String? {
     // Format: "Reacted X to "..." where X is the emoji. Fallback to first emoji in text.
     guard
       let reactedRange = text.range(of: "Reacted "),
@@ -365,23 +424,6 @@ extension MessageStore {
       }
     }
     return nil
-  }
-
-  private static func detectReactionColumns(connection: Connection) -> Bool {
-    do {
-      let rows = try connection.prepare("PRAGMA table_info(message)")
-      var columns = Set<String>()
-      for row in rows {
-        if let name = row[1] as? String {
-          columns.insert(name.lowercased())
-        }
-      }
-      return columns.contains("guid")
-        && columns.contains("associated_message_guid")
-        && columns.contains("associated_message_type")
-    } catch {
-      return false
-    }
   }
 
   private struct ReactionKey: Hashable {

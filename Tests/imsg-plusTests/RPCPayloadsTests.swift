@@ -7,7 +7,7 @@ import Testing
 @Test
 func isGroupHandleFlagsGroup() {
   #expect(isGroupHandle(identifier: "iMessage;+;chat123", guid: "") == true)
-  #expect(isGroupHandle(identifier: "", guid: "iMessage;-;chat999") == true)
+  #expect(isGroupHandle(identifier: "", guid: "iMessage;-;chat999") == false)
   #expect(isGroupHandle(identifier: "+1555", guid: "") == false)
 }
 
@@ -30,7 +30,7 @@ func chatPayloadIncludesParticipantsAndGroupFlag() {
 }
 
 @Test
-func messagePayloadIncludesChatFields() {
+func messagePayloadIncludesChatFields() throws {
   let message = Message(
     rowID: 5,
     chatID: 10,
@@ -42,7 +42,9 @@ func messagePayloadIncludesChatFields() {
     handleID: nil,
     attachmentsCount: 1,
     guid: "msg-guid-5",
-    replyToGUID: "msg-guid-1"
+    replyToGUID: "msg-guid-1",
+    threadOriginatorGUID: "thread-guid-5",
+    destinationCallerID: "me@icloud.com"
   )
   let chatInfo = ChatInfo(
     id: 10,
@@ -69,7 +71,7 @@ func messagePayloadIncludesChatFields() {
     date: Date(timeIntervalSince1970: 2),
     associatedMessageID: 5
   )
-  let payload = messagePayload(
+  let payload = try messagePayload(
     message: message,
     chatInfo: chatInfo,
     participants: ["+111"],
@@ -79,6 +81,8 @@ func messagePayloadIncludesChatFields() {
   #expect(payload["chat_id"] as? Int64 == 10)
   #expect(payload["guid"] as? String == "msg-guid-5")
   #expect(payload["reply_to_guid"] as? String == "msg-guid-1")
+  #expect(payload["destination_caller_id"] as? String == "me@icloud.com")
+  #expect(payload["thread_originator_guid"] as? String == "thread-guid-5")
   #expect(payload["chat_identifier"] as? String == "iMessage;+;chat123")
   #expect(payload["chat_name"] as? String == "Group")
   #expect(payload["is_group"] as? Bool == true)
@@ -89,7 +93,7 @@ func messagePayloadIncludesChatFields() {
 }
 
 @Test
-func messagePayloadOmitsEmptyReplyToGuid() {
+func messagePayloadOmitsEmptyReplyToGuid() throws {
   let message = Message(
     rowID: 6,
     chatID: 10,
@@ -103,7 +107,7 @@ func messagePayloadOmitsEmptyReplyToGuid() {
     guid: "msg-guid-6",
     replyToGUID: nil
   )
-  let payload = messagePayload(
+  let payload = try messagePayload(
     message: message,
     chatInfo: nil,
     participants: [],
@@ -111,6 +115,8 @@ func messagePayloadOmitsEmptyReplyToGuid() {
     reactions: []
   )
   #expect(payload["reply_to_guid"] == nil)
+  #expect(payload["destination_caller_id"] == nil)
+  #expect(payload["thread_originator_guid"] == nil)
   #expect(payload["guid"] as? String == "msg-guid-6")
 }
 
