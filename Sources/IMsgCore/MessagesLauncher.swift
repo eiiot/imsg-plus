@@ -4,19 +4,13 @@ import Foundation
 public final class MessagesLauncher: @unchecked Sendable {
   public static let shared = MessagesLauncher()
 
-  // File-based IPC paths (must match the paths in IMsgInjected.m)
+  // Unix socket IPC path (must match the path in IMsgInjected.m)
   // The dylib uses NSHomeDirectory() which resolves to the container path
   // But from outside we need to use the real home + container path
-  private var commandFile: String {
+  private var socketPath: String {
     let containerPath =
       NSHomeDirectory() + "/Library/Containers/com.apple.MobileSMS/Data"
-    return containerPath + "/.imsg-plus-command.json"
-  }
-
-  private var responseFile: String {
-    let containerPath =
-      NSHomeDirectory() + "/Library/Containers/com.apple.MobileSMS/Data"
-    return containerPath + "/.imsg-plus-response.json"
+    return containerPath + "/.imsg-plus.sock"
   }
 
   private var lockFile: String {
@@ -82,9 +76,8 @@ public final class MessagesLauncher: @unchecked Sendable {
     // Wait for Messages to fully terminate and clean up files
     Thread.sleep(forTimeInterval: 1.0)
 
-    // Clean up old IPC files
-    try? FileManager.default.removeItem(atPath: commandFile)
-    try? FileManager.default.removeItem(atPath: responseFile)
+    // Clean up old IPC socket and lock file
+    try? FileManager.default.removeItem(atPath: socketPath)
     try? FileManager.default.removeItem(atPath: lockFile)
 
     // Launch Messages.app with dylib injection
@@ -153,7 +146,7 @@ public final class MessagesLauncher: @unchecked Sendable {
     throw MessagesLauncherError.socketTimeout
   }
 
-  /// Send a command synchronously using file-based IPC
+  /// Send a command synchronously via Unix domain socket
   private func sendCommandSync(action: String, params: [String: Any]) throws -> [String: Any] {
     lock.lock()
     defer { lock.unlock() }
@@ -165,43 +158,75 @@ public final class MessagesLauncher: @unchecked Sendable {
       "params": params,
     ]
 
-    // Write command to file
     let jsonData = try JSONSerialization.data(withJSONObject: command, options: [])
-    try jsonData.write(to: URL(fileURLWithPath: commandFile))
 
-    // Wait for response (poll response file)
-    let deadline = Date().addingTimeInterval(10.0)
-    while Date() < deadline {
-      Thread.sleep(forTimeInterval: 0.05)
+    // Connect to Unix socket
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else {
+      throw MessagesLauncherError.socketError("Failed to create socket: \(String(cString: strerror(errno)))")
+    }
+    defer { close(fd) }
 
-      // Check if response file has content
-      guard let responseData = try? Data(contentsOf: URL(fileURLWithPath: responseFile)),
-        responseData.count > 2
-      else {
-        continue
-      }
+    // Set timeout
+    var tv = timeval(tv_sec: 10, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-      // Check if command file was cleared (indicating processing completed)
-      if let cmdData = try? Data(contentsOf: URL(fileURLWithPath: commandFile)),
-        cmdData.count <= 2
-      {
-
-        // Parse response
-        guard
-          let response = try? JSONSerialization.jsonObject(with: responseData, options: [])
-            as? [String: Any]
-        else {
-          throw MessagesLauncherError.invalidResponse
-        }
-
-        // Clear response file
-        try? "".write(toFile: responseFile, atomically: true, encoding: .utf8)
-
-        return response
+    // Connect
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = socketPath.utf8CString
+    guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
+      throw MessagesLauncherError.socketError("Socket path too long")
+    }
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+      pathBytes.withUnsafeBufferPointer { buf in
+        memcpy(ptr, buf.baseAddress!, buf.count)
       }
     }
 
-    throw MessagesLauncherError.socketError("Timeout waiting for response")
+    let connectResult = withUnsafePointer(to: &addr) { ptr in
+      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+        connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+      }
+    }
+    guard connectResult == 0 else {
+      throw MessagesLauncherError.socketError("Failed to connect: \(String(cString: strerror(errno)))")
+    }
+
+    // Send command JSON + newline
+    var toSend = jsonData
+    toSend.append(contentsOf: [0x0a])  // newline
+    let written = toSend.withUnsafeBytes { buf in
+      send(fd, buf.baseAddress!, buf.count, 0)
+    }
+    guard written == toSend.count else {
+      throw MessagesLauncherError.socketError("Failed to send command")
+    }
+
+    // Read response (until newline or connection close)
+    var responseData = Data()
+    var readBuf = [UInt8](repeating: 0, count: 4096)
+    while true {
+      let n = recv(fd, &readBuf, readBuf.count, 0)
+      if n <= 0 { break }
+      responseData.append(contentsOf: readBuf[..<n])
+      if readBuf[..<n].contains(0x0a) { break }
+    }
+
+    guard !responseData.isEmpty else {
+      throw MessagesLauncherError.socketError("Empty response from helper")
+    }
+
+    // Parse response JSON
+    guard
+      let response = try? JSONSerialization.jsonObject(with: responseData, options: [])
+        as? [String: Any]
+    else {
+      throw MessagesLauncherError.invalidResponse
+    }
+
+    return response
   }
 
   /// Send a command asynchronously

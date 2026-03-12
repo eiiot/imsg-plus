@@ -11,23 +11,22 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <pthread.h>
 
 #pragma mark - Constants
 
-// File-based IPC paths (in container for sandbox compatibility)
-static NSString *kCommandFile = nil;
-static NSString *kResponseFile = nil;
+static NSString *kSocketPath = nil;
 static NSString *kLockFile = nil;
-static dispatch_source_t fileWatchSource = nil;
-static NSTimer *fileWatchTimer = nil;
+static int serverSocketFd = -1;
+static int pendingAsyncFd = -1;  // For async responses (react handler)
 static int lockFd = -1;
 
-static void initFilePaths(void) {
-    if (kCommandFile == nil) {
-        // Use container path which Messages.app can write to
+static void initSocketPath(void) {
+    if (kSocketPath == nil) {
         NSString *containerPath = NSHomeDirectory();
-        kCommandFile = [containerPath stringByAppendingPathComponent:@".imsg-plus-command.json"];
-        kResponseFile = [containerPath stringByAppendingPathComponent:@".imsg-plus-response.json"];
+        kSocketPath = [containerPath stringByAppendingPathComponent:@".imsg-plus.sock"];
         kLockFile = [containerPath stringByAppendingPathComponent:@".imsg-plus-ready"];
     }
 }
@@ -324,13 +323,17 @@ static NSDictionary* handleRead(NSInteger requestId, NSDictionary *params) {
     }
 }
 
-// Helper to write a response dictionary to the response file (for async handlers)
-static void writeResponseToFile(NSDictionary *response) {
-    initFilePaths();
-    NSData *responseData = [NSJSONSerialization dataWithJSONObject:response options:NSJSONWritingPrettyPrinted error:nil];
-    [responseData writeToFile:kResponseFile atomically:YES];
-    [@"" writeToFile:kCommandFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    NSLog(@"[imsg-plus] Wrote async response to file");
+// Write an async response to the pending client socket (for async handlers like react)
+static void writeAsyncResponse(NSDictionary *response) {
+    if (pendingAsyncFd >= 0) {
+        NSData *data = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+        if (data) {
+            write(pendingAsyncFd, data.bytes, data.length);
+            write(pendingAsyncFd, "\n", 1);
+        }
+        close(pendingAsyncFd);
+        pendingAsyncFd = -1;
+    }
 }
 
 // Map reaction type to verb string for summary text
@@ -403,7 +406,7 @@ static NSDictionary* handleReact(NSInteger requestId, NSDictionary *params) {
                   message, message ? [message class] : @"nil");
 
             if (!message) {
-                writeResponseToFile(errorResponse(requestId,
+                writeAsyncResponse(errorResponse(requestId,
                     [NSString stringWithFormat:@"Message not found for GUID: %@", messageGUID]));
                 return;
             }
@@ -500,7 +503,7 @@ static NSDictionary* handleReact(NSInteger requestId, NSDictionary *params) {
                 // Create the IMMessage for the reaction using the long init method
                 Class IMMessageClass = NSClassFromString(@"IMMessage");
                 if (!IMMessageClass) {
-                    writeResponseToFile(errorResponse(requestId, @"IMMessage class not found"));
+                    writeAsyncResponse(errorResponse(requestId, @"IMMessage class not found"));
                     return;
                 }
 
@@ -520,7 +523,7 @@ static NSDictionary* handleReact(NSInteger requestId, NSDictionary *params) {
                         }
                     }
                     free(methods);
-                    writeResponseToFile(errorResponse(requestId,
+                    writeAsyncResponse(errorResponse(requestId,
                         @"IMMessage initWithSender:time:text:...associatedMessage... selector not found"));
                     return;
                 }
@@ -565,7 +568,7 @@ static NSDictionary* handleReact(NSInteger requestId, NSDictionary *params) {
                 );
 
                 if (!reactionMessage) {
-                    writeResponseToFile(errorResponse(requestId, @"Failed to create reaction IMMessage (init returned nil)"));
+                    writeAsyncResponse(errorResponse(requestId, @"Failed to create reaction IMMessage (init returned nil)"));
                     return;
                 }
 
@@ -574,14 +577,14 @@ static NSDictionary* handleReact(NSInteger requestId, NSDictionary *params) {
                 // Send the reaction message
                 SEL sendSel = @selector(sendMessage:);
                 if (![chat respondsToSelector:sendSel]) {
-                    writeResponseToFile(errorResponse(requestId, @"Chat does not respond to sendMessage:"));
+                    writeAsyncResponse(errorResponse(requestId, @"Chat does not respond to sendMessage:"));
                     return;
                 }
 
                 [chat performSelector:sendSel withObject:reactionMessage];
                 NSLog(@"[imsg-plus] ✅ Sent reaction message via sendMessage:");
 
-                writeResponseToFile(successResponse(requestId, @{
+                writeAsyncResponse(successResponse(requestId, @{
                     @"handle": handle,
                     @"guid": messageGUID,
                     @"type": type,
@@ -591,7 +594,7 @@ static NSDictionary* handleReact(NSInteger requestId, NSDictionary *params) {
                 }));
             } @catch (NSException *exception) {
                 NSLog(@"[imsg-plus] ❌ Exception in react completion: %@\n%@", exception.reason, exception.callStackSymbols);
-                writeResponseToFile(errorResponse(requestId,
+                writeAsyncResponse(errorResponse(requestId,
                     [NSString stringWithFormat:@"Failed in react completion: %@", exception.reason]));
             }
         }
@@ -609,16 +612,14 @@ static NSDictionary* handleReact(NSInteger requestId, NSDictionary *params) {
     void (^originalBlock)(id) = completionBlock;
     completionBlock = nil; // Release our reference; loadInv already retained it
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        // Check if response file has been written (completion fired)
-        NSData *responseData = [NSData dataWithContentsOfFile:kResponseFile];
-        if (!responseData || responseData.length < 3) {
+        if (pendingAsyncFd >= 0) {
             NSLog(@"[imsg-plus] ⚠️ React completion timeout after 5s for GUID: %@", messageGUID);
-            writeResponseToFile(errorResponse(requestId,
+            writeAsyncResponse(errorResponse(requestId,
                 [NSString stringWithFormat:@"Timeout: message GUID not found or completion never fired: %@", messageGUID]));
         }
     });
 
-    // Return nil to signal async handling — processCommandFile will check for this
+    // Return nil to signal async handling — handleClientConnection will store the fd
     return nil;
 }
 
@@ -719,89 +720,135 @@ static NSDictionary* processCommand(NSDictionary *command) {
 
 #pragma mark - Socket Server
 
-static void processCommandFile(void) {
-    @autoreleasepool {
-        initFilePaths();
+static void handleClientConnection(int clientFd) {
+    // Set timeout on client socket
+    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+    setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-        // Read command file
-        NSError *error = nil;
-        NSData *commandData = [NSData dataWithContentsOfFile:kCommandFile options:0 error:&error];
-        if (!commandData || error) {
-            return;
+    // Read command (until newline or EOF, max 64KB)
+    NSMutableData *buffer = [NSMutableData data];
+    char readBuf[4096];
+    BOOL gotNewline = NO;
+    while (!gotNewline && buffer.length < 65536) {
+        ssize_t n = read(clientFd, readBuf, sizeof(readBuf));
+        if (n <= 0) break;
+        [buffer appendBytes:readBuf length:n];
+        for (ssize_t i = 0; i < n; i++) {
+            if (readBuf[i] == '\n') {
+                gotNewline = YES;
+                break;
+            }
         }
+    }
 
-        // Parse JSON
-        NSDictionary *command = [NSJSONSerialization JSONObjectWithData:commandData options:0 error:&error];
-        if (error || ![command isKindOfClass:[NSDictionary class]]) {
-            NSDictionary *response = errorResponse(0, @"Invalid JSON in command file");
-            NSData *responseData = [NSJSONSerialization dataWithJSONObject:response options:NSJSONWritingPrettyPrinted error:nil];
-            [responseData writeToFile:kResponseFile atomically:YES];
-            return;
+    if (buffer.length == 0) {
+        close(clientFd);
+        return;
+    }
+
+    // Parse JSON
+    NSError *error = nil;
+    NSDictionary *command = [NSJSONSerialization JSONObjectWithData:buffer options:0 error:&error];
+    if (error || ![command isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *response = errorResponse(0, @"Invalid JSON");
+        NSData *responseData = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+        if (responseData) {
+            write(clientFd, responseData.bytes, responseData.length);
+            write(clientFd, "\n", 1);
         }
+        close(clientFd);
+        return;
+    }
 
-        // Timer runs on main run loop, so we're already on the main thread for IMCore access
-        NSDictionary *result = processCommand(command);
+    // Process command (already on main thread via dispatch)
+    NSDictionary *result = processCommand(command);
 
-        if (result != nil) {
-            // Synchronous response — write it now
-            NSData *responseData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
-            [responseData writeToFile:kResponseFile atomically:YES];
-
-            // Clear command file to indicate we processed it
-            [@"" writeToFile:kCommandFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
-
-            NSLog(@"[imsg-plus] Processed command, wrote response");
-        } else {
-            // Async handler (e.g., react) will write its own response
-            [@"" writeToFile:kCommandFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            NSLog(@"[imsg-plus] Command dispatched async, response pending");
+    if (result != nil) {
+        // Synchronous response
+        NSData *responseData = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
+        if (responseData) {
+            write(clientFd, responseData.bytes, responseData.length);
+            write(clientFd, "\n", 1);
         }
+        close(clientFd);
+    } else {
+        // Async handler (react) — store fd for later response
+        pendingAsyncFd = clientFd;
     }
 }
 
-static void startFileWatcher(void) {
-    initFilePaths();
+static void *socketAcceptLoop(void *arg) {
+    int serverFd = (int)(intptr_t)arg;
 
-    NSLog(@"[imsg-plus] Starting file-based IPC");
-    NSLog(@"[imsg-plus] Command file: %@", kCommandFile);
-    NSLog(@"[imsg-plus] Response file: %@", kResponseFile);
+    while (1) {
+        int clientFd = accept(serverFd, NULL, NULL);
+        if (clientFd < 0) {
+            if (errno == EINTR) continue;
+            NSLog(@"[imsg-plus] accept() failed: %s", strerror(errno));
+            break;
+        }
 
-    // Create/clear command and response files
-    [@"" writeToFile:kCommandFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    [@"" writeToFile:kResponseFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        // Dispatch to main queue for IMCore access
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                handleClientConnection(clientFd);
+            }
+        });
+    }
+
+    return NULL;
+}
+
+static void startSocketServer(void) {
+    initSocketPath();
+
+    NSLog(@"[imsg-plus] Starting Unix socket IPC at %@", kSocketPath);
+
+    // Remove stale socket
+    unlink(kSocketPath.UTF8String);
+
+    // Create socket
+    serverSocketFd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (serverSocketFd < 0) {
+        NSLog(@"[imsg-plus] Failed to create socket: %s", strerror(errno));
+        return;
+    }
+
+    // Bind
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, kSocketPath.UTF8String, sizeof(addr.sun_path) - 1);
+
+    if (bind(serverSocketFd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        NSLog(@"[imsg-plus] Failed to bind socket: %s", strerror(errno));
+        close(serverSocketFd);
+        serverSocketFd = -1;
+        return;
+    }
+
+    // Listen
+    if (listen(serverSocketFd, 5) < 0) {
+        NSLog(@"[imsg-plus] Failed to listen on socket: %s", strerror(errno));
+        close(serverSocketFd);
+        serverSocketFd = -1;
+        return;
+    }
 
     // Create lock file to indicate we're ready
     lockFd = open(kLockFile.UTF8String, O_CREAT | O_WRONLY, 0644);
     if (lockFd >= 0) {
-        // Write PID to lock file
         NSString *pidStr = [NSString stringWithFormat:@"%d", getpid()];
         write(lockFd, pidStr.UTF8String, pidStr.length);
     }
 
-    // Watch command file for changes using NSTimer on the main run loop.
-    // dispatch_source timers get deallocated in injected dylib contexts,
-    // but NSTimer tied to the main run loop survives reliably.
-    __block NSDate *lastModified = nil;
-    NSTimer *timer = [NSTimer timerWithTimeInterval:0.1 repeats:YES block:^(NSTimer * _Nonnull t) {
-        @autoreleasepool {
-            NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:kCommandFile error:nil];
-            NSDate *modDate = attrs[NSFileModificationDate];
+    // Spawn accept thread
+    pthread_t thread;
+    pthread_create(&thread, NULL, socketAcceptLoop, (void *)(intptr_t)serverSocketFd);
+    pthread_detach(thread);
 
-            if (modDate && ![modDate isEqualToDate:lastModified]) {
-                // Check if file has content
-                NSData *data = [NSData dataWithContentsOfFile:kCommandFile];
-                if (data && data.length > 2) {  // More than just "{}"
-                    lastModified = modDate;
-                    processCommandFile();
-                }
-            }
-        }
-    }];
-    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
-    fileWatchTimer = timer;  // Prevent deallocation
-    fileWatchSource = nil;   // No longer using dispatch_source
-
-    NSLog(@"[imsg-plus] File watcher started, ready for commands");
+    NSLog(@"[imsg-plus] Socket server started, ready for commands");
 }
 
 #pragma mark - Dylib Entry Point
@@ -843,8 +890,8 @@ static void injectedInit(void) {
             NSLog(@"[imsg-plus] IMChatRegistry NOT available");
         }
 
-        // Start file watcher for IPC
-        startFileWatcher();
+        // Start socket server for IPC
+        startSocketServer();
     });
 }
 
@@ -852,13 +899,14 @@ __attribute__((destructor))
 static void injectedCleanup(void) {
     NSLog(@"[imsg-plus] Cleaning up...");
 
-    if (fileWatchTimer) {
-        [fileWatchTimer invalidate];
-        fileWatchTimer = nil;
+    if (serverSocketFd >= 0) {
+        close(serverSocketFd);
+        serverSocketFd = -1;
     }
-    if (fileWatchSource) {
-        dispatch_source_cancel(fileWatchSource);
-        fileWatchSource = nil;
+
+    if (pendingAsyncFd >= 0) {
+        close(pendingAsyncFd);
+        pendingAsyncFd = -1;
     }
 
     if (lockFd >= 0) {
@@ -867,6 +915,7 @@ static void injectedCleanup(void) {
     }
 
     // Clean up files
-    initFilePaths();
+    initSocketPath();
+    unlink(kSocketPath.UTF8String);
     [[NSFileManager defaultManager] removeItemAtPath:kLockFile error:nil];
 }
