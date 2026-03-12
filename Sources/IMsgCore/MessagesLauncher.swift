@@ -209,13 +209,13 @@ public final class MessagesLauncher: @unchecked Sendable {
     // Ensure Messages.app is running with injection
     try ensureRunning()
 
-    // Capture params as a sendable copy
-    let paramsCopy = params
-
+    // Run synchronous command on the serial queue
     return try await withCheckedThrowingContinuation { continuation in
+      // Use nonisolated(unsafe) to cross the sendability boundary for [String: Any]
+      nonisolated(unsafe) let capturedParams = params
       queue.async {
         do {
-          let response = try self.sendCommandSync(action: action, params: paramsCopy)
+          let response = try self.sendCommandSync(action: action, params: capturedParams)
           continuation.resume(returning: response)
         } catch {
           continuation.resume(throwing: error)
