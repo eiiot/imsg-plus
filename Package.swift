@@ -1,4 +1,4 @@
-// swift-tools-version: 6.1
+// swift-tools-version: 6.0
 import PackageDescription
 
 let package = Package(
@@ -10,7 +10,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/steipete/Commander.git", from: "0.2.1"),
-        .package(url: "https://github.com/stephencelis/SQLite.swift.git", from: "0.15.5"),
+        .package(url: "https://github.com/stephencelis/SQLite.swift.git", "0.15.3"..<"0.16.0"),
         .package(url: "https://github.com/marmelroy/PhoneNumberKit.git", from: "4.2.5"),
     ],
     targets: [
