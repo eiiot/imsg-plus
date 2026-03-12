@@ -8,6 +8,7 @@ public enum IMsgError: LocalizedError, Sendable {
   case appleScriptFailure(String)
   case invalidReaction(String)
   case chatNotFound(chatID: Int64)
+  case invalidArgument(String)
 
   public var errorDescription: String? {
     switch self {
@@ -45,6 +46,8 @@ public enum IMsgError: LocalizedError, Sendable {
         """
     case .chatNotFound(let chatID):
       return "Chat not found: \(chatID)"
+    case .invalidArgument(let value):
+      return "Invalid argument: \(value)"
     }
   }
 }
